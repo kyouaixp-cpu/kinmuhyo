@@ -58,6 +58,29 @@
   //       onValueのrestoreFromDataをスキップして上書きを防ぐ
   // ══════════════════════════════════════════
 
+  // ── 版の確認：データベースの版番号より古い画面は保存を止め、再読み込みを促す ──
+  // （古い画面が古い内容で上書きするのを防ぐ。公開のたびに APP_VERSION を出力版番号に合わせて上げる）
+  window._outdated = false;
+  function _blockOutdated(){
+    if(window._outdated) return;
+    window._outdated = true;
+    const el = document.createElement('div');
+    el.style.cssText = 'position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;padding:16px';
+    el.innerHTML = '<div style="background:#fff;border-radius:10px;padding:20px;max-width:360px;text-align:center;font-size:14px;line-height:1.7">'
+      + '<b>新しい版があります</b><br>この画面は古い版のため、保存できません。<br>再読み込みしてください。<br><br>'
+      + '<button style="padding:10px 20px;font-size:14px" onclick="location.href=location.pathname+\'?v=\'+Date.now()">再読み込み</button></div>';
+    document.body.appendChild(el);
+  }
+  let _versionUnsubscribe = null;
+  window._fbStartVersionCheck = () => {
+    if(_versionUnsubscribe) return;
+    _versionUnsubscribe = onValue(ref(db, 'kinmuhyo/appVersion'), (snapshot) => {
+      const v = +snapshot.val() || 0;
+      if(v > APP_VERSION) _blockOutdated();
+      else if(v < APP_VERSION) set(ref(db, 'kinmuhyo/appVersion'), APP_VERSION).catch(e=>console.error('版番号の保存エラー:', e));
+    });
+  };
+
   let _saveTimer = null;
   let _latestPayload = null;
   let _skippedData = null; // 保存待ち中に届いた他端末の最新通知（待ち終了後に反映する）
@@ -65,19 +88,20 @@
   window._lastSavedJson = null;
 
   window._fbSave = (payload) => {
-    if(!auth.currentUser) return;
-    _latestPayload = payload;
+    if(!auth.currentUser || window._outdated) return;
+    _latestPayload = {...(_latestPayload||{}), ...payload}; // 保存待ちの間の変更をまとめて送る
     window._lastSavedJson = JSON.stringify(payload);
     window._isSaving = true;
     if(_saveTimer) clearTimeout(_saveTimer);
     _saveTimer = setTimeout(async () => {
       _saveTimer = null;
-      if(!auth.currentUser){ window._isSaving = false; return; }
+      if(!auth.currentUser || window._outdated){ window._isSaving = false; _latestPayload = null; return; }
+      const toSend = _latestPayload; _latestPayload = null;
       try {
         // set()（丸ごと上書き）ではなくupdate()（部分マージ）を使う。
         // payloadに含まれないキー（staffData/schedData/confirmedMonthsは専用の
         // 粒度で個別保存されるためここには含まれない）はそのまま保持される。
-        await update(ref(db, 'kinmuhyo/shared'), _latestPayload);
+        await update(ref(db, 'kinmuhyo/shared'), toSend);
         setTimeout(()=>{
           window._isSaving = false; window._lastSavedJson = null;
           // 次の保存待ちがなければ、待っている間に届いた最新データを反映する
@@ -100,7 +124,7 @@
   //       Firebaseへ部分パスのupdate()を行い、無関係な編集同士が
   //       干渉しないようにする。
   window._fbUpdatePaths = async (pathValues) => {
-    if(!auth.currentUser) return;
+    if(!auth.currentUser || window._outdated) return;
     if(!pathValues || !Object.keys(pathValues).length) return;
     try {
       await update(ref(db, 'kinmuhyo/shared'), pathValues);
@@ -183,14 +207,13 @@
     });
   }
 
-  // 即時保存（beforeunload用）
-  window._fbSaveImmediate = async (payload) => {
-    if(!auth.currentUser) return;
-    try {
-      await update(ref(db, 'kinmuhyo/shared'), payload);
-    } catch(e) {
-      console.error('Firebase即時保存エラー:', e);
-    }
+  // ページを閉じる直前：保存待ち（0.5秒）の分だけを送る。
+  // 以前は「最後に保存した内容」を毎回送り直しており、閉じるたびに他の人の変更を古い内容に戻していた
+  window._fbFlushPending = () => {
+    if(!_saveTimer || !_latestPayload || !auth.currentUser || window._outdated) return;
+    clearTimeout(_saveTimer); _saveTimer = null;
+    const toSend = _latestPayload; _latestPayload = null;
+    update(ref(db, 'kinmuhyo/shared'), toSend);
   };
 
   // ══════════════════════════════════════════
@@ -203,7 +226,7 @@
   //       パスに分離し、他の状態保存の影響を受けないようにする。
   // ══════════════════════════════════════════
   window._fbSetConfirmedMonth = async (m, value) => {
-    if(!auth.currentUser) return;
+    if(!auth.currentUser || window._outdated) return;
     try {
       await set(ref(db, 'kinmuhyo/confirmedYM/'+m), value?true:null);
     } catch(e) {
@@ -245,6 +268,7 @@
       window._currentEmail = user.email || user.displayName || '';
       window._fbStartSync();
       window._fbStartConfirmedSync();
+      window._fbStartVersionCheck();
     } else {
       // 未ログイン → ログインパネルを表示
       if(overlay) overlay.style.display = 'flex';
@@ -840,7 +864,8 @@ let staffData={};
 let schedData={}; // schedData[年月キー][name] = [{k,h}, ...]
 // 最後にFirebaseから受け取った（＝手元の元になった）勤務・希望休。保存時はこれと比べて「変わったマスだけ」送る。
 // 理由：まるごと保存すると、裏で開きっぱなしの古い画面から操作したとき、他の人の入力を古い内容で上書きしてしまう
-let _baseSched={},_baseStaff={};
+let _baseSched={},_baseStaff={},_baseShared={};
+const APP_VERSION=63; // 公開のたびに出力版番号（index_vNN）に合わせて上げる
 // nenkyuFY = 現在の前年度繰越・本年度付与が対象としている有給年度（10月始まり。更新ボタンでのみ進める）
 let nenkyuFY;
 let nenkyuData={};
@@ -1036,31 +1061,27 @@ function restoreFromData(data){
   }
   _baseSched=serializeSchedData(schedData);
   _baseStaff=serializeStaffData(staffData);
+  _baseShared=sharedState();
 }
 window.restoreFromData = restoreFromData;
 
 const escHtml=s=>String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 /* ══ SAVE / LOAD (Firebase) ══ */
+// 設定類（勤務・希望休・確定以外）の今の状態。year・monthは各端末のUI状態のため含めない
+const sharedState=()=>JSON.parse(JSON.stringify({cfg,STAFF,SHIFTS,GROUPS,shukyuKijun,
+  tochoYM:serializeTochoDays(),nenkyuData,staffLinks}));
+// 設定類を「変わった所だけ」保存する。当直日は月ごと、有給は人ごと、紐付けはアカウントごと、週休基準は年ごと。
+// 理由：まるごと保存すると、開きっぱなしの古い画面で1つ変えただけで他の部分も古い内容に戻ってしまう
 function saveAll(){
-  window._isSaving = true;
-  // year・monthは各端末のUI状態のためpayloadに含めない
-  const payload={
-    cfg: JSON.parse(JSON.stringify(cfg)),
-    STAFF: [...STAFF],
-    SHIFTS: JSON.parse(JSON.stringify(SHIFTS)),
-    GROUPS: JSON.parse(JSON.stringify(GROUPS)),
-    shukyuKijun: JSON.parse(JSON.stringify(shukyuKijun)),
-    tochoYM: serializeTochoDays(),
-    // confirmedMonths・staffData・schedDataはここに含めない。
-    // 複数人が同時に別々のスタッフ・日付を編集した際、丸ごと上書きで
-    // お互いの変更を消してしまう競合を防ぐため、専用の粒度で個別保存する
-    // （confirmedMonths→_fbSetConfirmedMonth、staffData/schedData→
-    // saveStaffScoped/saveSchedScoped、まとめて全部書き換える場合はsaveAllFull）
-    nenkyuData: JSON.parse(JSON.stringify(nenkyuData)),
-    staffLinks: JSON.parse(JSON.stringify(staffLinks))
-  };
-  if(typeof window._fbSave==='function') window._fbSave(payload);
-  window._lastPayload = payload;
+  const cur=sharedState(),paths={};
+  const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+  ['cfg','STAFF','SHIFTS','GROUPS'].forEach(k=>{ if(!same(cur[k],_baseShared[k])) paths[k]=cur[k]??null; });
+  ['shukyuKijun','tochoYM','nenkyuData','staffLinks'].forEach(k=>{
+    const c=cur[k]||{},b=_baseShared[k]||{};
+    new Set([...Object.keys(c),...Object.keys(b)]).forEach(x=>{ if(!same(c[x],b[x])) paths[k+'/'+x]=c[x]??null; });
+  });
+  _baseShared=cur;
+  if(Object.keys(paths).length&&typeof window._fbSave==='function'){ window._isSaving=true; window._fbSave(paths); }
   // 勤務種別パネルが開いていれば直接再描画（Firebase折り返しを待たない）
   if(typeof _currentSetPanel!=='undefined' && _currentSetPanel==='shifts'
      && document.getElementById('scr-settings')?.classList.contains('on')
@@ -1107,7 +1128,6 @@ function addSchedPaths(paths,entries){
 // 複数月・複数スタッフのstaffData/schedDataを一括で書き換える操作専用。
 // 通常の編集操作ではsaveAll()・saveStaffScoped()・saveSchedScoped()を使うこと）
 function saveAllFull(){
-  window._isSaving = true;
   const payload={
     cfg: JSON.parse(JSON.stringify(cfg)),
     STAFF: [...STAFF],
@@ -1122,9 +1142,9 @@ function saveAllFull(){
     nenkyuData: JSON.parse(JSON.stringify(nenkyuData)),
     staffLinks: JSON.parse(JSON.stringify(staffLinks))
   };
-  if(typeof window._fbSave==='function') window._fbSave(payload);
-  window._lastPayload = payload;
-  _baseSched=serializeSchedData(schedData);_baseStaff=serializeStaffData(staffData);
+  // 保存待ちの部分保存と重ならないよう、すぐに送る
+  if(typeof window._fbUpdatePaths==='function') window._fbUpdatePaths(payload);
+  _baseSched=serializeSchedData(schedData);_baseStaff=serializeStaffData(staffData);_baseShared=sharedState();
 }
 function loadAll(){
   // Firebase onValue で自動同期されるため、初期ロードはfalseを返す
@@ -2598,11 +2618,9 @@ window.addEventListener('resize',applyLayoutMode);
 window.addEventListener('orientationchange',()=>setTimeout(applyLayoutMode,150));
 applyLayoutMode();
 
-// ページ離脱前に未送信の保存をフラッシュ（問題２対策）
+// ページ離脱前に、保存待ちの分だけを送る
 window.addEventListener('beforeunload', () => {
-  if(window._lastPayload && typeof window._fbSaveImmediate === 'function'){
-    window._fbSaveImmediate(window._lastPayload);
-  }
+  if(typeof window._fbFlushPending === 'function') window._fbFlushPending();
 });
 
 /* ══ モバイル専用: 希望入力カレンダーのスワイプで月切替 ══
