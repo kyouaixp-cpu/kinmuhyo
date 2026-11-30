@@ -838,6 +838,9 @@ let confirmedMonths={}; // { 年月キー: true } 勤務表が確定済みの月
 // staffData[name][年月キー][day] = {wish, limit, ng:Set, comment, kibou:shiftKey}
 let staffData={};
 let schedData={}; // schedData[年月キー][name] = [{k,h}, ...]
+// 最後にFirebaseから受け取った（＝手元の元になった）勤務・希望休。保存時はこれと比べて「変わったマスだけ」送る。
+// 理由：まるごと保存すると、裏で開きっぱなしの古い画面から操作したとき、他の人の入力を古い内容で上書きしてしまう
+let _baseSched={},_baseStaff={};
 // nenkyuFY = 現在の前年度繰越・本年度付与が対象としている有給年度（10月始まり。更新ボタンでのみ進める）
 let nenkyuFY;
 let nenkyuData={};
@@ -1008,9 +1011,9 @@ function restoreFromData(data){
       const k=scKey(m);
       schedData[k]={};
       if(mv) Object.entries(mv).forEach(([name,arr])=>{
-        schedData[k][name]=Array.isArray(arr)
-          ? arr.map(cell=>typeof cell==='string'?{k:cell,h:0}:(cell&&cell.k?cell:{k:'empty',h:0}))
-          : [];
+        // マス単位で保存するため、Firebaseが配列でなく数字の鍵のオブジェクトで返すことがある
+        const a=Array.isArray(arr)?arr:(arr&&typeof arr==='object'?Array.from({length:Math.max(-1,...Object.keys(arr).map(Number))+1},(_,i)=>arr[i]):[]);
+        schedData[k][name]=a.map(cell=>typeof cell==='string'?{k:cell,h:0}:(cell&&cell.k?cell:{k:'empty',h:0}));
       });
     });
   }
@@ -1025,12 +1028,14 @@ function restoreFromData(data){
       if(mv) Object.entries(clean(mv)).forEach(([mo,dv])=>{
         const k=stKey(mo);
         staffData[n][k]={};
-        if(dv) Object.entries(dv).forEach(([d,v])=>{
+        if(dv) Object.entries(clean(dv)).forEach(([d,v])=>{
           staffData[n][k][+d]={...v,ng:new Set(v.ng||[])};
         });
       });
     });
   }
+  _baseSched=serializeSchedData(schedData);
+  _baseStaff=serializeStaffData(staffData);
 }
 window.restoreFromData = restoreFromData;
 
@@ -1068,7 +1073,15 @@ function saveAll(){
 function saveStaffScoped(name, schedEntries){
   if(typeof window._fbUpdatePaths!=='function') return;
   const paths={};
-  paths['staffYM/'+name]=serializeStaffData({[name]:staffData[name]||{}})[name]||{};
+  const cur=serializeStaffData({[name]:staffData[name]||{}})[name]||{};
+  const base=_baseStaff[name]||{};
+  new Set([...Object.keys(cur),...Object.keys(base)]).forEach(k=>{
+    const c=cur[k]||{},b=base[k]||{};
+    new Set([...Object.keys(c),...Object.keys(b)]).forEach(d=>{
+      if(JSON.stringify(c[d])!==JSON.stringify(b[d])) paths['staffYM/'+name+'/'+k+'/'+d]=c[d]??null;
+    });
+  });
+  _baseStaff[name]=cur;
   addSchedPaths(paths,schedEntries);
   window._fbUpdatePaths(paths);
 }
@@ -1083,7 +1096,11 @@ function saveSchedScoped(entries){
 function addSchedPaths(paths,entries){
   (entries||[]).forEach(([m,nm])=>{
     if(!(schedData[m]&&schedData[m][nm])) return;
-    paths['schedYM/'+m+'/'+nm]=serializeSchedData({[m]:{[nm]:schedData[m][nm]}})[m][nm];
+    const cur=serializeSchedData({[m]:{[nm]:schedData[m][nm]}})[m][nm];
+    const base=_baseSched[m]?.[nm]||[];
+    cur.forEach((c,i)=>{ if(JSON.stringify(c)!==JSON.stringify(base[i])) paths['schedYM/'+m+'/'+nm+'/'+i]=c; });
+    if(!_baseSched[m])_baseSched[m]={};
+    _baseSched[m][nm]=cur;
   });
 }
 // 全項目を丸ごと保存する（スタッフ追加・削除、有給年次更新、バックアップ復元など、
@@ -1107,6 +1124,7 @@ function saveAllFull(){
   };
   if(typeof window._fbSave==='function') window._fbSave(payload);
   window._lastPayload = payload;
+  _baseSched=serializeSchedData(schedData);_baseStaff=serializeStaffData(staffData);
 }
 function loadAll(){
   // Firebase onValue で自動同期されるため、初期ロードはfalseを返す
@@ -1324,7 +1342,7 @@ function renderStaffCal(){
 
 function tapDay(d){
   if(!STAFF.length)return;
-  ensureDay(currentStaff,month,d);
+  ensureDay(currentStaff,curYM(),d);
   const dd=staffData[currentStaff][curYM()][d];
 
   if(currentMode==='wish'){
@@ -1433,7 +1451,7 @@ function hideDetail(){
 
 function saveCondition(){
   if(!selectedDay)return;
-  ensureDay(currentStaff,month,selectedDay);
+  ensureDay(currentStaff,curYM(),selectedDay);
   const dd=staffData[currentStaff][curYM()][selectedDay];
   dd.comment=document.getElementById('comment-inp').value.trim();
   if(!dd.ng.size&&!dd.comment)dd.limit=false;
@@ -1443,7 +1461,7 @@ function saveCondition(){
 
 function saveKibou(){
   if(!selectedDay)return;
-  ensureDay(currentStaff,month,selectedDay);
+  ensureDay(currentStaff,curYM(),selectedDay);
   const dd=staffData[currentStaff][curYM()][selectedDay];
   dd.kibou=kibouSelected;
   // 管理者カレンダーに直接反映
@@ -2186,6 +2204,7 @@ function removeStaff(i){
   delete staffData[name];
   delete nenkyuData[name];
   Object.keys(schedData).forEach(m=>delete schedData[m][name]);
+  delete _baseStaff[name];Object.keys(_baseSched).forEach(m=>delete _baseSched[m][name]);
   // 紐付けも削除
   Object.keys(staffLinks).forEach(uid=>{if(staffLinks[uid]===name)delete staffLinks[uid];});
   saveAll();
