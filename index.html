@@ -58,6 +58,12 @@
   //       onValueのrestoreFromDataをスキップして上書きを防ぐ
   // ══════════════════════════════════════════
 
+  // ── データの置き場所（v64〜）──
+  // 8月27日より前の版は kinmuhyo/shared を丸ごと置き換える（set）。その版を開いたままの端末が
+  // 新しいデータを消し、11月26日の内容に巻き戻す事故が起きたため、古い版が触らない kinmuhyo/app だけを使う
+  const SHARED = 'kinmuhyo/app/shared';
+  const CONFIRMED = 'kinmuhyo/app/confirmed';
+
   // ── 版の確認：データベースの版番号より古い画面は保存を止め、再読み込みを促す ──
   // （古い画面が古い内容で上書きするのを防ぐ。公開のたびに APP_VERSION を出力版番号に合わせて上げる）
   window._outdated = false;
@@ -101,7 +107,7 @@
         // set()（丸ごと上書き）ではなくupdate()（部分マージ）を使う。
         // payloadに含まれないキー（staffData/schedData/confirmedMonthsは専用の
         // 粒度で個別保存されるためここには含まれない）はそのまま保持される。
-        await update(ref(db, 'kinmuhyo/shared'), toSend);
+        await update(ref(db, SHARED), toSend);
         setTimeout(()=>{
           window._isSaving = false; window._lastSavedJson = null;
           // 次の保存待ちがなければ、待っている間に届いた最新データを反映する
@@ -127,7 +133,7 @@
     if(!auth.currentUser || window._outdated) return;
     if(!pathValues || !Object.keys(pathValues).length) return;
     try {
-      await update(ref(db, 'kinmuhyo/shared'), pathValues);
+      await update(ref(db, SHARED), pathValues);
     } catch(e) {
       console.error('部分保存エラー:', e);
       alert('保存に失敗しました。通信状況を確認してください。');
@@ -138,15 +144,20 @@
   let _fbUnsubscribe = null; // onValue の解除関数
   window._fbStartSync = () => {
     if(_fbUnsubscribe) return; // すでにリスナー登録済み
-    _fbUnsubscribe = onValue(ref(db, 'kinmuhyo/shared'), async (snapshot) => {
+    _fbUnsubscribe = onValue(ref(db, SHARED), async (snapshot) => {
       const data = snapshot.val();
 
       // 初回ロード：Firebaseの最新データで初期化（データなし=空の状態で起動）
       if(!window._appInitialized){
+        // 新しい置き場所が空なら、一度だけ v61〜v63 の場所から写す（写した後にもう一度呼ばれる）
+        if(!data){
+          if(await _copyToApp()) return;
+          alert('データを読み込めませんでした。管理者に連絡してください。');
+          return;
+        }
         window._appInitialized = true;
         STAFF.forEach(n=>{staffData[n]={};nenkyuData[n]={grant:0,carry:0,hourLimit:16};});
         if(data && typeof window.restoreFromData === 'function') window.restoreFromData(data);
-        if(data && !data.ymMigrated) await _migrateYM();
         ensureSchedule(curYM());
         initAll();
         return;
@@ -190,21 +201,19 @@
       } catch(e) { console.error('データ反映エラー:', e); }
   }
 
-  // 月だけの鍵（1〜12）から年月キー（202704など）への1回だけの移行。
-  // 古い場所（schedData/staffData/tochoDays/confirmedMonths）は元に戻せるよう消さずに残す
-  async function _migrateYM(){
-    const old = (await get(ref(db, 'kinmuhyo/confirmedMonths'))).val() || {};
-    const conf = {};
-    Object.keys(old).forEach(m => { if(old[m]) conf[legacyYM(+m)] = true; });
-    if(nenkyuFY === undefined) nenkyuFY = 2026; // 2026年10月に旧方式で更新済み（2026-11-26 ユーザー確認）
-    await update(ref(db, 'kinmuhyo'), {
-      'shared/schedYM': serializeSchedData(schedData),
-      'shared/staffYM': serializeStaffData(staffData),
-      'shared/tochoYM': serializeTochoDays(),
-      'shared/nenkyuFY': nenkyuFY,
-      'shared/ymMigrated': true,
-      'confirmedYM': Object.keys(conf).length ? conf : null,
-    });
+  // v61〜v63 の置き場所（kinmuhyo/shared の年月キーの項目、kinmuhyo/confirmedYM）から新しい置き場所へ1回だけ写す。
+  // 古い版に丸ごと置き換えられていた（年月キーの項目がない）ときは写さない
+  async function _copyToApp(){
+    const src = (await get(ref(db, 'kinmuhyo/shared'))).val();
+    if(!src || !src.ymMigrated || !src.schedYM) return false;
+    const out = {};
+    ['cfg','STAFF','SHIFTS','GROUPS','shukyuKijun','tochoYM','nenkyuData','staffLinks','schedYM','staffYM','nenkyuFY','ymMigrated']
+      .forEach(k => { if(src[k] !== undefined) out[k] = src[k]; });
+    const conf = (await get(ref(db, 'kinmuhyo/confirmedYM'))).val();
+    // 同時に開いた別の端末が先に写して入力を始めていたら、上書きしない
+    if((await get(ref(db, SHARED))).exists()) return true;
+    await update(ref(db, 'kinmuhyo/app'), { shared: out, confirmed: conf || null });
+    return true;
   }
 
   // ページを閉じる直前：保存待ち（0.5秒）の分だけを送る。
@@ -213,7 +222,7 @@
     if(!_saveTimer || !_latestPayload || !auth.currentUser || window._outdated) return;
     clearTimeout(_saveTimer); _saveTimer = null;
     const toSend = _latestPayload; _latestPayload = null;
-    update(ref(db, 'kinmuhyo/shared'), toSend);
+    update(ref(db, SHARED), toSend);
   };
 
   // ══════════════════════════════════════════
@@ -228,7 +237,7 @@
   window._fbSetConfirmedMonth = async (m, value) => {
     if(!auth.currentUser || window._outdated) return;
     try {
-      await set(ref(db, 'kinmuhyo/confirmedYM/'+m), value?true:null);
+      await set(ref(db, CONFIRMED+'/'+m), value?true:null);
     } catch(e) {
       console.error('確定状態の保存エラー:', e);
       alert('確定状態の保存に失敗しました。通信状況を確認してください。');
@@ -238,7 +247,7 @@
   let _fbConfirmedUnsubscribe = null;
   window._fbStartConfirmedSync = () => {
     if(_fbConfirmedUnsubscribe) return;
-    _fbConfirmedUnsubscribe = onValue(ref(db, 'kinmuhyo/confirmedYM'), (snapshot) => {
+    _fbConfirmedUnsubscribe = onValue(ref(db, CONFIRMED), (snapshot) => {
       const data = snapshot.val() || {};
       confirmedMonths = {};
       Object.entries(data).forEach(([m,v]) => { if(v) confirmedMonths[+m] = true; });
@@ -865,7 +874,7 @@ let schedData={}; // schedData[年月キー][name] = [{k,h}, ...]
 // 最後にFirebaseから受け取った（＝手元の元になった）勤務・希望休。保存時はこれと比べて「変わったマスだけ」送る。
 // 理由：まるごと保存すると、裏で開きっぱなしの古い画面から操作したとき、他の人の入力を古い内容で上書きしてしまう
 let _baseSched={},_baseStaff={},_baseShared={};
-const APP_VERSION=63; // 公開のたびに出力版番号（index_vNN）に合わせて上げる
+const APP_VERSION=64; // 公開のたびに出力版番号（index_vNN）に合わせて上げる
 // nenkyuFY = 現在の前年度繰越・本年度付与が対象としている有給年度（10月始まり。更新ボタンでのみ進める）
 let nenkyuFY;
 let nenkyuData={};
